@@ -1,4 +1,10 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 // The roast: one sentence, at most 160 characters. The turn is a role
@@ -36,11 +42,21 @@ for (const ch of text) {
   if (code === 0x7f) {
     fail("DEL character U+007f");
   }
-  if (code >= 0x200b && code <= 0x200f) {
+  // Invisible format characters: zero-width space/joiners, directional
+  // marks and isolates, word joiner, soft hyphen, BOM.
+  if (
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2060 && code <= 0x2064) ||
+    code === 0x00ad ||
+    code === 0xfeff
+  ) {
     fail(`invisible format character U+${code.toString(16)}`);
   }
-  if (code === 0xfeff) {
-    fail("BOM character U+feff");
+  // Unicode line/paragraph separators would break the single-line rule
+  // even though they are not \n or \r.
+  if (code === 0x2028 || code === 0x2029) {
+    fail(`line separator U+${code.toString(16)}`);
   }
 }
 
@@ -49,12 +65,32 @@ for (const ch of text) {
 const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 mkdirSync(outDir, { recursive: true });
 const outPath = join(outDir, "entry.txt");
-writeFileSync(outPath, text, "utf8");
 
-// Read it back and refuse to report success unless the written text is
-// byte-identical to the validated line.
-const written = readFileSync(outPath, "utf8");
-if (written !== text) {
-  fail("written file differs from the roast");
+// Atomic write: write the full payload to a temp file in the same
+// directory, then rename it over the destination, so entry.txt is
+// never observed half-written. A stale temp file from an earlier
+// interrupted run is removed on failure.
+const tmpPath = join(outDir, `.entry.txt.tmp-${process.pid}`);
+try {
+  writeFileSync(tmpPath, text, "utf8");
+  renameSync(tmpPath, outPath);
+} catch (err) {
+  try {
+    rmSync(tmpPath, { force: true });
+  } catch {
+    // Best effort cleanup; the original error is what matters.
+  }
+  fail(`failed to write ${outPath}: ${(err as Error).message}`);
+}
+
+// Read it back at byte level and refuse to report success unless the
+// written bytes are identical to the validated line, with no added
+// trailing newline or encoding change.
+const expected = Buffer.from(text, "utf8");
+const written = readFileSync(outPath);
+if (!written.equals(expected)) {
+  fail(
+    `written file differs from the roast: ${written.length} bytes on disk, expected ${expected.length}`,
+  );
 }
 console.log(`Wrote ${text.length} characters to ${outPath}`);
